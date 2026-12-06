@@ -1,0 +1,25 @@
+{
+  "outputDirectory": "public",
+  "rewrites": [
+    {
+      "source": "/mcp/:route",
+      "destination": "/api/mcp?route=:route"
+    },
+    {
+      "source": "/.well-known/oauth-protected-resource/mcp/:route",
+      "destination": "/api/oauth?p=prm&route=:route"
+    },
+    {
+      "source": "/.well-known/oauth-authorization-server",
+      "destination": "/api/oauth?p=as"
+    },
+    {
+      "source": "/oauth/google/callback",
+      "destination": "/api/oauth?p=gcb"
+    },
+    {
+      "source": "/oauth/:p",
+      "destination": "/api/oauth?p=:p"
+    }
+  ]
+}

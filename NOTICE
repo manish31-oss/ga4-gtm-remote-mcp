@@ -1,0 +1,10 @@
+GA4 and GTM remote MCP server
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software derived from stape-io/google-tag-manager-mcp-server
+(https://github.com/stape-io/google-tag-manager-mcp-server), Copyright 2025 Stape,
+licensed under the Apache License, Version 2.0. The GTM tools in gtm/ are derived from it.
+
+The original GA read tools are based on googleanalytics/google-analytics-mcp
+(https://github.com/googleanalytics/google-analytics-mcp), licensed under the
+Apache License, Version 2.0.

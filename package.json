@@ -1,0 +1,25 @@
+{
+  "name": "remote-mcp",
+  "private": true,
+  "scripts": {
+    "dev": "tsx --env-file=.env lib/dev.ts",
+    "smoke": "tsx --env-file=.env scripts/smoke.mts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@googleapis/analyticsadmin": "^22.0.2",
+    "@googleapis/analyticsdata": "^10.1.1",
+    "@googleapis/tagmanager": "^20.0.1",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "google-auth-library": "^11.3.4",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
