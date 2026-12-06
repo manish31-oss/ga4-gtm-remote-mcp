@@ -2,7 +2,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { HttpError, clientIp, hostOk, limited, readBody } from "./guard.js";
 import { casKey, delKey, getKey, incrKey, requireStore, setKey } from "./store.js";
-import { audit, gUrl, googleCfg, googleRevoke, googleScope, googleToken, mask, scopeOk, seal } from "./google.js";
+import { audit, gUrl, googleCfg, googleRevoke, googleScope, googleToken, mask, removedMsg, scopeOk, seal } from "./google.js";
+import { goneEmail, readCred, removeAccess } from "./allow.js";
 
 /** Routes and the scopes a human may grant on each. The human picks on the login page; the client's request is ignored. */
 export const SCOPES = { ga: ["read", "write"], gtm: ["read", "write"] } as const;
@@ -336,6 +337,18 @@ ${passOn ? `<label class=pw for=pp>Passphrase</label><input id=pp type=password 
       const r = verify(b.refresh_token, "refresh");
       if (!r) return err("Refresh token invalid or expired. Reconnect the connector.");
       if (r.fat <= nowS()) return err("Connection is older than 90 days. Reconnect the connector.");
+      // FR1.2: re-check the allow-list before anything is issued or rotated
+      const cfg = googleCfg();
+      if (!cfg || !cfg.allow.size) throw new HttpError(503, "Sign-in is not available on this server right now. Try again later."); // FR3.2: retryable, nothing destroyed
+      const gk = typeof r.gk === "string" ? r.gk : "", v = await readCred(cfg, gk);
+      if (!v.rt) {
+        const e = await goneEmail(cfg, gk);
+        return err(e ? removedMsg(e) : "Sign-in expired. Reconnect the connector.");
+      }
+      if (!cfg.allow.has(v.email!.toLowerCase())) {
+        await removeAccess(cfg, { gk, rt: v.rt, email: v.email!, trigger: "refresh", fid: r.fid }).catch((e) => console.error("access removal failed:", e.message));
+        return err(removedMsg(v.email!));
+      }
       if ((await incrKey(`famcnt:${r.fid}`, FAMILY_MAX_AGE)) > FAMILY_MAX_REFRESHES) {
         await delKey(`fam:${r.fid}`);
         return err("Too many refreshes. Reconnect the connector.");

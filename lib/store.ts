@@ -57,6 +57,22 @@ export async function delKey(k: string): Promise<void> {
   else mem.delete(k);
 }
 
+/** Keys (env prefix stripped) that start with `prefix`. SCAN may repeat a key and may miss keys changed mid-scan, so callers must be idempotent.
+ * ponytail: O(keys in the shared database); switch to an index set if the database grows past ~100k keys. */
+export async function scanKeys(prefix: string): Promise<string[]> {
+  requireStore();
+  const out = new Set<string>();
+  if (!storeConfigured) { for (const k of mem.keys()) if (k.startsWith(P + prefix) && live(k)) out.add(k.slice(P.length)); return [...out]; }
+  let cur = "0";
+  for (let i = 0; i < 1000; i++) { // hard stop: a runaway cursor must not loop forever
+    const [next, ks] = (await redis(["SCAN", cur, "MATCH", P + prefix + "*", "COUNT", 500])) as [string, string[]];
+    for (const k of ks) if (k.startsWith(P + prefix)) out.add(k.slice(P.length)); // re-check: never return another environment's key
+    cur = String(next);
+    if (cur === "0") return [...out];
+  }
+  throw new Error("scan did not finish");
+}
+
 const CAS = "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]) return 1 else return 0 end";
 /** Atomically replace k's value old -> neu. Returns false if the current value is not `old`. */
 export async function casKey(k: string, old: string, neu: string, ttl: number): Promise<boolean> {

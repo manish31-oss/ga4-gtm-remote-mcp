@@ -1,5 +1,6 @@
 {
   "outputDirectory": "public",
+  "crons": [{ "path": "/api/sweep", "schedule": "17 3 * * *" }],
   "rewrites": [
     {
       "source": "/mcp/:route",

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { als, credErr, googleCfg, googleScope, mask, open, scopeOk, seal } from "../lib/google.js";
+import { als, credErr, gaAuth, googleCfg, googleScope, mask, open, removedMsg, scopeOk, seal, unavailableMsg } from "../lib/google.js";
 
 const ok = (n: string) => console.log("PASS  " + n);
 
@@ -68,5 +68,13 @@ als.run({ route: "gtm", email: "a@b.co" }, () => {
   assert.equal(credErr({ code: 403 }, "t"), "The Google account a@b.co has no access to this container, or this connection's access level does not allow the action. Check the ID, or reconnect with an account and access level that allow it.");
   assert.equal(credErr({ code: 500 }, "t"), null);
 }); ok("credErr: invalid_grant -> REJECTED copy, 403 -> NO_ACCESS copy, 500 -> null (AC-29, AC-30)");
+
+// removed / unavailable credential states (FR1.4, FR3.2): the tool's auth call throws the exact copy
+process.env.GOOGLE_CLIENT_ID = good.GOOGLE_CLIENT_ID; process.env.GOOGLE_CLIENT_SECRET = "s"; process.env.TOKEN_ENC_KEY = KEY;
+const thrown = (c: object) => als.run({ route: "ga", ...c } as any, () => { try { gaAuth(); } catch (e) { return (e as Error).message; } return ""; });
+assert.equal(thrown({ reason: "removed", email: "a@b.co" }), "The Google account a@b.co is no longer allowed on this server. Ask the server owner to add it back, then remove and re-add the connector.");
+assert.equal(thrown({ reason: "removed", email: "a@b.co" }), removedMsg("a@b.co"));
+assert.equal(thrown({ reason: "unavailable" }), unavailableMsg); assert.match(thrown({ reason: "missing" }), /^This connection's Google sign-in is missing or unreadable/);
+ok("client(): removed and unavailable states throw their own copy; missing keeps the reconnect copy (FR1.4, FR3.2)");
 
 console.log("all checks passed");

@@ -93,6 +93,7 @@ What you need: a Vercel account, an Upstash Redis database (the free tier is eno
 **Staging (optional):** use a Vercel Preview environment with its own `OAUTH_SECRET`, plus a second redirect URI on the same Google client.
 - Store keys are prefixed per environment (`prd:`, `stg:`, `dev:`), so one Upstash database can serve both.
 - Both environments share the Google client. Revoking the app at myaccount.google.com therefore cuts that account off in both.
+- Vercel runs cron jobs on production only, so on staging call `GET /api/sweep` by hand with `Authorization: Bearer <CRON_SECRET>`.
 
 ### Environment variables
 
@@ -106,6 +107,7 @@ Never commit these.
 | `ALLOWED_GOOGLE_EMAILS` | Comma-separated; case and spaces are ignored. Empty means every sign-in is rejected. |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | The token store. `KV_REST_API_URL` / `KV_REST_API_TOKEN` from Vercel's integration also work. |
 | `ALLOWED_HOSTS` | Optional. Comma-separated extra hosts, for example a custom domain. |
+| `CRON_SECRET` | Random, 16 or more letters and digits. Vercel sends it to the daily `/api/sweep` job. Unset means the sweep answers 401 and never runs. Set it in Production, and in Preview to run the sweep by hand on staging. |
 | `OAUTH_PASSPHRASE` | Optional, 12 to 256 characters. If set, the consent page also asks for it. |
 
 If the Google client, secret or key is missing or invalid, **Continue with Google** shows a "not configured" page. On Vercel without a store, the token endpoint returns `503` and MCP calls fail closed.
@@ -128,6 +130,13 @@ If the Google client, secret or key is missing or invalid, **Continue with Googl
   - Change `OAUTH_SECRET` to revoke every connection.
   - Changing `TOKEN_ENC_KEY` makes stored Google credentials unreadable, so every connector must be re-added.
   - To revoke Google access, go to myaccount.google.com/permissions, then re-add the connector.
+- **Removing a user:**
+  - Remove the email from `ALLOWED_GOOGLE_EMAILS` and redeploy. On that person's next tool call or token refresh, the server revokes their Google token, deletes their stored credential and ends the connection ("The Google account ... is no longer allowed on this server.").
+  - If they never come back, the daily sweep does the same for every stored credential. It runs on Vercel Cron once a day, at some point within its scheduled hour on the Hobby plan.
+  - **Check the list after every edit.** Entries that aren't valid emails are dropped silently, as at sign-in. For example, `a@x.io,b@x.io;c@x.io` keeps only `a@x.io`, so `b@x.io` and `c@x.io` are then revoked.
+  - If the list is empty or the Google settings are invalid, nobody is revoked or deleted: tool calls say "try again later" and refreshes answer 503. Fix the setting and connections resume.
+  - Google revokes all of a person's tokens for your Cloud project at once, so their second connection may log `google_revoke: "failed"`. That's expected, not a leak.
+  - To let someone back in, add the email again; they then remove and re-add the connector.
 
 ## Local development
 
