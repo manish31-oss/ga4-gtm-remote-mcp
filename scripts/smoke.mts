@@ -7,7 +7,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { SCOPE_SETS } from "../lib/google.js";
+import { SCOPE_SETS, removedMsg, seal, unavailableMsg } from "../lib/google.js";
 
 let bad = 0;
 const check = (n: string, pass: boolean, d = "") => { if (!pass) bad++; console.log(`${pass ? "PASS" : "FAIL"}  ${n}${d ? "  | " + d.slice(0, 160).replace(/\s+/g, " ") : ""}`); };
@@ -18,13 +18,19 @@ const read = async (req: IncomingMessage) => { let s = ""; for await (const c of
 // ---------- mock Upstash (REST) ----------
 const R = new Map<string, { v: string; exp: number }>();
 let outage: "none" | "gcred" | "all" = "none";
+let failDelGcred = false; // partial-failure injection: DEL of a credential fails
 const rget = (k: string) => { const e = R.get(k); if (e && e.exp > Date.now()) return e; R.delete(k); return undefined; };
 function redis(cmd: any[]): unknown {
   const [op, ...a] = cmd;
   if (outage === "all" || (outage === "gcred" && op === "SET" && String(a[0]).includes(":gcred:"))) throw new Error("outage");
+  if (failDelGcred && op === "DEL" && String(a[0]).includes(":gcred:")) throw new Error("injected");
   const now = Date.now();
   if (op === "SET") { const [k, v, , ttl, nx] = a; if (nx && rget(k)) return null; R.set(k, { v: String(v), exp: now + Number(ttl) * 1000 }); return "OK"; }
   if (op === "GET") return rget(a[0])?.v ?? null;
+  if (op === "SCAN") { // pages of 2 so the cursor loop in scanKeys is exercised; only `prefix*` patterns
+    const ks = [...R.keys()].filter((k) => k.startsWith(String(a[2]).slice(0, -1)) && rget(k)).sort(), i = Number(a[0]);
+    return [i + 2 >= ks.length ? "0" : String(i + 2), ks.slice(i, i + 2)];
+  }
   if (op === "DEL") return R.delete(a[0]) ? 1 : 0;
   if (op === "EVAL") {
     const [script, , k, ...args] = a, e = rget(k);
@@ -40,6 +46,7 @@ const keys = (pre: string) => [...R.keys()].filter((k) => k.startsWith(pre) && r
 // Google's `code` is a scenario the test picks: {email, verified, scope, rt, mode}.
 const CLIENT = "123-smoke.apps.googleusercontent.com";
 const revoked: string[] = [], issuedGoogle: string[] = [];
+let repeatRevokes = 0; // revokes repeated on purpose by the partial-failure check (one removal, two revoke calls)
 const G = "https://www.googleapis.com/auth/";
 const fullScope = (route: string, sc: string) => ["openid", G + "userinfo.email", ...SCOPE_SETS[`${route}:${sc}`]].join(" ");
 const mock = createServer(async (req, res) => {
@@ -69,9 +76,10 @@ const MOCK = `http://127.0.0.1:${(mock.address() as AddressInfo).port}`;
 // ---------- dev servers ----------
 const SECRET = randomBytes(24).toString("base64url"), PASS = "smoke-passphrase-123", K1 = randomBytes(32).toString("base64"), K2 = randomBytes(32).toString("base64");
 const ALLOW = " Tester@Example.com , other@x.io";
+const CRONS = randomBytes(18).toString("base64url");
 const logs: string[] = [];
 const base = { OAUTH_SECRET: SECRET, OAUTH_PASSPHRASE: PASS, GOOGLE_CLIENT_ID: CLIENT, GOOGLE_CLIENT_SECRET: "mock-secret", TOKEN_ENC_KEY: K1, ALLOWED_GOOGLE_EMAILS: ALLOW,
-  UPSTASH_REDIS_REST_URL: MOCK + "/redis", UPSTASH_REDIS_REST_TOKEN: "x", GOOGLE_TOKEN_URL: MOCK + "/token", GOOGLE_REVOKE_URL: MOCK + "/revoke", VERCEL: "", VERCEL_ENV: "" };
+  UPSTASH_REDIS_REST_URL: MOCK + "/redis", UPSTASH_REDIS_REST_TOKEN: "x", GOOGLE_TOKEN_URL: MOCK + "/token", GOOGLE_REVOKE_URL: MOCK + "/revoke", VERCEL: "", VERCEL_ENV: "", CRON_SECRET: CRONS };
 // .env still supplies GOOGLE_REFRESH_TOKEN / GOOGLE_GA_CREDS_JSON (if present) so AC-36 proves they are ignored.
 const kids: ChildProcess[] = [];
 async function start(port: number, env: Record<string, string>) {
@@ -340,6 +348,103 @@ check("PRD 4.6 GTM read-only: write still blocked in code before Google", t.isEr
   check("AC-40 (local) pre-cut-over token without gk: sign-in missing", t.isError && /^This connection's Google sign-in is missing or unreadable\. Remove and re-add the GA connector/.test(t.t), t.t);
 }
 
+// ================= Allow-list enforcement, layer 1 (FR1.1 to FR1.5, FR3.2) =================
+{
+  const audLines = (a: string) => logs.join("").split("\n").filter((l) => l.startsWith("{\"audit\"")).map((l) => JSON.parse(l)).filter((x) => x.audit === a);
+  const restart = async (env: Record<string, string>) => { s1.kill(); await new Promise((r) => s1.once("exit", r)); s1 = await start(P, env); };
+  const conn = async (route: string, who: string) => { const { st, code } = await signin(S1, route, "read", okScn(route, "read", who)); return (await exchange(S1, code, st.verifier)).j; };
+  const gkOf = (j: any) => payload(j.access_token).gk as string, fidOf = (j: any) => payload(j.access_token).fid as string;
+  const lst = (j: any, route = "gtm") => mcp(S1, route, j.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const callMsg = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "gtm_account", arguments: { action: "list", accountId: "0" } } };
+  const GA = (j: any) => tool(S1, "ga", j.access_token, "get_property_details", { property_id: "123456789" });
+  const GTM = (j: any) => tool(S1, "gtm", j.access_token, "gtm_account", { action: "list", accountId: "0" });
+  const T = "tester@example.com", O = "other@x.io";
+  const tGa = await conn("ga", T), tGtm = await conn("gtm", T), tBatch = await conn("gtm", T), tPart = await conn("gtm", T);
+  const oGa = await conn("ga", O), oGtm = await conn("gtm", O), oEmpty = await conn("gtm", O);
+
+  await restart({ ALLOWED_GOOGLE_EMAILS: O });                                        // tester is removed from the list
+  const removedBefore = audLines("ACCESS_REMOVED").length, rv = revoked.length;
+  const l1 = await lst(tGtm);
+  check("FR1.1 removed person: tools/list still works, nothing removed", l1.r.status === 200 && !!R.get(`dev:gcred:${gkOf(tGtm)}`) && audLines("ACCESS_REMOVED").length === removedBefore && revoked.length === rv);
+  const x = await GA(tGa);
+  check("AC-1 removed person: next tool call fails with the FR1.4 copy", x.isError && x.t === removedMsg(T), x.t);
+  const dead = await lst(tGa, "ga");
+  check("AC-2 credential, family and access token gone; Google token revoked", !R.get(`dev:gcred:${gkOf(tGa)}`) && !R.get(`dev:fam:${fidOf(tGa)}`) && dead.r.status === 401 && revoked.length === rv + 1 && /^MOCKRT-/.test(revoked[revoked.length - 1]));
+  const a1 = audLines("ACCESS_REMOVED").filter((l) => l.connection === gkOf(tGa));
+  check("AC-9 exactly one ACCESS_REMOVED (tool_call, masked, no token)", a1.length === 1 && a1[0].trigger === "tool_call" && a1[0].reason === "not_on_allow_list" && a1[0].email === "t***@example.com" && a1[0].google_revoke === "ok");
+  const bt = await mcp(S1, "gtm", tBatch.access_token, [{ jsonrpc: "2.0", id: 1, method: "tools/list" }, callMsg]);
+  check("FR1.1 JSON-RPC batch with a tools/call removes; its tools/list element answers and its tools/call element carries the removed-user copy", bt.r.status === 200 && !R.get(`dev:gcred:${gkOf(tBatch)}`) && /gtm_account/.test(bt.text) && bt.text.includes(removedMsg(T)) && /"isError":true/.test(bt.text), `HTTP ${bt.r.status} ${bt.text.slice(0, 80)}`);
+  const rf = await refresh(S1, tGtm.refresh_token);
+  const a3 = audLines("ACCESS_REMOVED").filter((l) => l.connection === gkOf(tGtm));
+  check("AC-3 refresh of a removed person: invalid_grant with the copy, no tokens, one ACCESS_REMOVED (refresh)", rf.status === 400 && rf.j.error === "invalid_grant" && rf.j.error_description === removedMsg(T) && !rf.j.access_token && a3.length === 1 && a3[0].trigger === "refresh");
+  const rf2 = await refresh(S1, tGtm.refresh_token);
+  check("a repeated refresh gives the copy again (tombstone), no second ACCESS_REMOVED", rf2.status === 400 && rf2.j.error_description === removedMsg(T) && audLines("ACCESS_REMOVED").filter((l) => l.connection === gkOf(tGtm)).length === 1);
+  const og = await GA(oGa), om = await GTM(oGtm), orf = await refresh(S1, oGtm.refresh_token);
+  check("AC-5 an allowed person is unaffected on GA, GTM and refresh", og.isError && /Google rejected the stored sign-in for other@x\.io/.test(og.t) && om.isError && /Google rejected the stored sign-in for other@x\.io/.test(om.t) && orf.status === 200);
+  // partial failure (FR2.6): the credential DEL fails -> still denied with the copy; after the fault clears, a repeat completes
+  failDelGcred = true;
+  const p1 = await GTM(tPart), pr = await refresh(S1, tPart.refresh_token);
+  failDelGcred = false;
+  check("partial failure: tool call and refresh still deny with the copy while the DEL fails (never fails open)", p1.isError && p1.t === removedMsg(T) && pr.status === 400 && pr.j.error_description === removedMsg(T) && !!R.get(`dev:gcred:${gkOf(tPart)}`) && !!R.get(`dev:gone:${gkOf(tPart)}`));
+  R.delete(`dev:rm:${gkOf(tPart)}`); repeatRevokes++;
+  const p2 = await refresh(S1, tPart.refresh_token); // the family is already gone (it is deleted before the credential), so the client's next move is a refresh
+  check("partial failure: the next refresh completes the removal", p2.status === 400 && p2.j.error_description === removedMsg(T) && !R.get(`dev:gcred:${gkOf(tPart)}`) && !R.get(`dev:fam:${fidOf(tPart)}`) && audLines("ACCESS_REMOVED").filter((l) => l.connection === gkOf(tPart)).length === 1);
+
+  await restart({ ALLOWED_GOOGLE_EMAILS: "" });                                       // FR3.2: empty list
+  const rvE = revoked.length, remE = audLines("ACCESS_REMOVED").length;
+  const e1 = await GTM(oEmpty), e2 = await refresh(S1, oEmpty.refresh_token);
+  check("AC-7 empty list: tool call says try later, refresh is 503, nothing revoked or deleted", e1.isError && e1.t === unavailableMsg && e2.status === 503 && !e2.j.access_token
+    && !!R.get(`dev:gcred:${gkOf(oEmpty)}`) && !!R.get(`dev:fam:${fidOf(oEmpty)}`) && revoked.length === rvE && audLines("ACCESS_REMOVED").length === remE, `${e1.t} ${e2.status}`);
+  await restart({ TOKEN_ENC_KEY: "" });                                               // FR3.2: invalid config
+  const k1 = await GTM(oEmpty), k2 = await refresh(S1, oEmpty.refresh_token);
+  check("FR3.2 invalid config: tool call says try later, refresh is 503, nothing deleted", k1.isError && k1.t === unavailableMsg && k2.status === 503 && !!R.get(`dev:gcred:${gkOf(oEmpty)}`), `${k1.t} ${k2.status}`);
+
+  await restart({});                                                                  // list restored (tester and other)
+  const back = await GTM(oEmpty), brf = await refresh(S1, oEmpty.refresh_token);
+  check("AC-7 restored list: the same connection works again without a reconnect", back.isError && /Google rejected the stored sign-in for other@x\.io/.test(back.t) && brf.status === 200, back.t);
+  const nt = await conn("gtm", T), ng = await GTM(nt);
+  check("AC-6 / FR1.5 re-added person reconnects and works", ng.isError && /Google rejected the stored sign-in for tester@example\.com/.test(ng.t), ng.t);
+}
+
+// ================= Allow-list enforcement, layer 2: the daily sweep (FR2.1 to FR2.6) =================
+{
+  const audLines = (a: string) => logs.join("").split("\n").filter((l) => l.startsWith("{\"audit\"")).map((l) => JSON.parse(l)).filter((x) => x.audit === a);
+  const restart = async (env: Record<string, string>) => { s1.kill(); await new Promise((r) => s1.once("exit", r)); s1 = await start(P, env); };
+  const conn = async (route: string, who: string) => { const { st, code } = await signin(S1, route, "read", okScn(route, "read", who)); return (await exchange(S1, code, st.verifier)).j; };
+  const gkOf = (j: any) => payload(j.access_token).gk as string;
+  const sweepAt = (S: string, auth?: string) => req(`${S}/api/sweep`, { headers: auth ? { authorization: auth } : {} });
+  const T = "tester@example.com", O = "other@x.io";
+  const idle1 = await conn("gtm", T), idle2 = await conn("ga", T), keep = await conn("gtm", O);
+  await restart({ ALLOWED_GOOGLE_EMAILS: O });                                         // tester removed; idle1 and idle2 are never used again
+  const snap = [...R.keys()].filter((k) => k.includes(":gcred:")).sort().join();
+  const no = await sweepAt(S1), bad = await sweepAt(S1, "Bearer wrong-secret-wrong-secret");
+  check("AC-8 sweep without or with a wrong CRON_SECRET: 401 and nothing happens", no.r.status === 401 && bad.r.status === 401 && [...R.keys()].filter((k) => k.includes(":gcred:")).sort().join() === snap && !audLines("ALLOWLIST_SWEEP").length);
+  const rv = revoked.length;
+  const ok1 = await sweepAt(S1, `Bearer ${CRONS}`), j1 = JSON.parse(ok1.text || "{}");
+  check("AC-4 sweep: idle removed connections are deleted and revoked with no request from the person", ok1.r.status === 200 && j1.revoked >= 2 && j1.failed === 0 && !R.get(`dev:gcred:${gkOf(idle1)}`) && !R.get(`dev:gcred:${gkOf(idle2)}`)
+    && !!R.get(`dev:gcred:${gkOf(keep)}`) && revoked.length - rv === j1.revoked, ok1.text);
+  const sw = audLines("ALLOWLIST_SWEEP");
+  check("AC-9 one ALLOWLIST_SWEEP per run, counts only, no @ and no token", sw.length === 1 && sw[0].checked >= 3 && sw[0].revoked === j1.revoked && !JSON.stringify(sw[0]).includes("@") && audLines("ACCESS_REMOVED").filter((l) => l.trigger === "sweep" && l.connection === gkOf(idle1)).length === 1);
+  const t1 = await tool(S1, "gtm", idle1.access_token, "gtm_account", { action: "list", accountId: "0" });
+  check("FR2.2 a swept connection fails with the FR1.4 copy on its next request", t1.isError && t1.t === removedMsg(T), t1.t);
+  const rv2 = revoked.length, ok2 = await sweepAt(S1, `Bearer ${CRONS}`), j2 = JSON.parse(ok2.text || "{}");
+  check("AC-12 second sweep does nothing", ok2.r.status === 200 && j2.revoked === 0 && j2.failed === 0 && revoked.length === rv2 && audLines("ALLOWLIST_SWEEP").length === 2);
+
+  // AC-11: the production sweep touches only prd: keys, the preview (staging) sweep only stg: keys
+  const mkCred = (key: string, email: string) => { const gk = key.split(":gcred:")[1]; R.set(key, { v: seal(Buffer.from(K1, "base64"), `gcred:${gk}`, { rt: "MOCKRT-" + gk, sub: "1", email, sc: "read", ts: 1 }), exp: Date.now() + 3600_000 }); };
+  mkCred("prd:gcred:P1", T); mkCred("stg:gcred:S1", T); mkCred("dev:gcred:D1", T);
+  const SP = `http://127.0.0.1:${P + 4}`, SS = `http://127.0.0.1:${P + 5}`;
+  await start(P + 4, { VERCEL_ENV: "production", ALLOWED_GOOGLE_EMAILS: O });
+  await start(P + 5, { VERCEL_ENV: "preview", ALLOWED_GOOGLE_EMAILS: O });
+  const sp = await sweepAt(SP, `Bearer ${CRONS}`);
+  check("AC-11 production sweep removes prd: and leaves stg: and dev: alone", sp.r.status === 200 && !R.get("prd:gcred:P1") && !!R.get("stg:gcred:S1") && !!R.get("dev:gcred:D1"), sp.text);
+  const ss = await sweepAt(SS, `Bearer ${CRONS}`);
+  check("AC-11 staging sweep removes stg: and leaves dev: alone", ss.r.status === 200 && !R.get("stg:gcred:S1") && !!R.get("dev:gcred:D1"), ss.text);
+  const envs = audLines("ALLOWLIST_SWEEP").map((l) => l.env);
+  check("FR2.5 the sweep summary names its environment", envs.includes("production") && envs.includes("staging"), envs.join());
+  await restart({});                                                                    // list restored for the sections that follow
+}
+
 // ================= Epic 7 =================
 {
   const r = await rawHost(P, "/oauth/google/callback", "evil.example.com");
@@ -375,11 +480,13 @@ check("AC-21/39 no Google token, our code or our token in server logs", !secrets
 const audits = out.split("\n").filter((l) => l.startsWith("{\"audit\"")).map((l) => JSON.parse(l));
 const by = (a: string) => audits.filter((x) => x.audit === a);
 const reasons = new Set(by("SIGNIN_REJECTED").map((x) => x.reason.replace(/:.*/, "")));
-check("AC-39 every audit action is written", ["SIGNIN_COMPLETED", "SIGNIN_REJECTED", "SIGNIN_CANCELLED", "GOOGLE_GRANT_REVOKED", "GOOGLE_CREDENTIAL_REJECTED"].every((a) => by(a).length > 0), [...new Set(audits.map((x) => x.audit))].join(","));
+check("AC-39 every audit action is written", ["SIGNIN_COMPLETED", "SIGNIN_REJECTED", "SIGNIN_CANCELLED", "GOOGLE_GRANT_REVOKED", "GOOGLE_CREDENTIAL_REJECTED", "ACCESS_REMOVED"].every((a) => by(a).length > 0), [...new Set(audits.map((x) => x.audit))].join(","));
 check("AC-39 every rejection reason code appears", ["bad_state", "state_used", "cookie_mismatch", "google_error", "token_exchange_failed", "email_unverified", "email_not_allowed", "partial_scope", "no_refresh_token", "store_unavailable"].every((r) => reasons.has(r)), [...reasons].join(","));
 check("R1 no non-audit server log line has the full test email", !out.split("\n").some((l) => !l.startsWith("{\"audit\"") && /tester@example\.com/i.test(l)));
 check("AC-39 emails in audit lines are masked", audits.every((x) => !/@/.test(JSON.stringify(x)) || /"email":"[^"@]\*\*\*@[^"]+"/.test(JSON.stringify(x))) && !/tester@example|stranger@gmail/i.test(audits.map((x) => JSON.stringify(x)).join("")));
-check("AC-39 one GOOGLE_GRANT_REVOKED per revocation, all ok", by("GOOGLE_GRANT_REVOKED").length === revoked.length && by("GOOGLE_GRANT_REVOKED").every((x) => x.outcome === "ok"), `${by("GOOGLE_GRANT_REVOKED").length} vs ${revoked.length}`);
+check("AC-39 one GOOGLE_GRANT_REVOKED or ACCESS_REMOVED per revocation, all ok", by("GOOGLE_GRANT_REVOKED").length + by("ACCESS_REMOVED").length === revoked.length - repeatRevokes && by("GOOGLE_GRANT_REVOKED").every((x) => x.outcome === "ok") && by("ACCESS_REMOVED").every((x) => x.google_revoke === "ok"), `${by("GOOGLE_GRANT_REVOKED").length}+${by("ACCESS_REMOVED").length} vs ${revoked.length}`);
+check("AC-9 every ACCESS_REMOVED has the PRD fields, a masked email and a known trigger; every ALLOWLIST_SWEEP has no @", by("ACCESS_REMOVED").length > 0 && by("ACCESS_REMOVED").every((x) => x.reason === "not_on_allow_list" && ["tool_call", "refresh", "sweep"].includes(x.trigger) && typeof x.connection === "string" && /^[^@*]\*\*\*@[^@]+$/.test(x.email))
+  && by("ALLOWLIST_SWEEP").length > 0 && by("ALLOWLIST_SWEEP").every((x) => !JSON.stringify(x).includes("@")), `${by("ACCESS_REMOVED").length} removals, ${by("ALLOWLIST_SWEEP").length} sweeps`);
 check("AC-39 one SIGNIN_COMPLETED per successful callback", by("SIGNIN_COMPLETED").length === ourTokens.filter((x) => x && payload(x).typ === "code").length);
 check("AC-39 GOOGLE_CREDENTIAL_REJECTED reasons seen: missing, decrypt_failed, unauthorized", ["missing", "decrypt_failed", "unauthorized"].every((r) => by("GOOGLE_CREDENTIAL_REJECTED").some((x) => x.reason === r)), by("GOOGLE_CREDENTIAL_REJECTED").map((x) => x.reason).join(","));
 check("N1 GOOGLE_CREDENTIAL_REJECTED connection is the connection's gk", ([["unauthorized", payload(gtmTok.access_token).gk], ["missing", missGk], ["decrypt_failed", decGk]] as const)

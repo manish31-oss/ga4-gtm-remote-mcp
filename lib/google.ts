@@ -80,16 +80,20 @@ export const mask = (email?: string) => {
 };
 
 // ---- Per-request Google credential (LLD D7, D8, §5.2). GOOGLE_REFRESH_TOKEN / GOOGLE_GA_CREDS_JSON are never read (PRD 6.4). ----
-export type Ctx = { route: string; gk?: string; rt?: string; email?: string; reason?: "missing" | "decrypt_failed"; logged?: boolean };
+export type Ctx = { route: string; gk?: string; rt?: string; email?: string; reason?: "missing" | "decrypt_failed" | "removed" | "unavailable"; logged?: boolean };
 export const als = new AsyncLocalStorage<Ctx>();
 export class CredError extends Error {}
 const con = (c?: Ctx) => (c?.route === "ga" ? "GA" : "GTM");
 const MISSING = (c?: Ctx) => `This connection's Google sign-in is missing or unreadable. Remove and re-add the ${con(c)} connector in Claude to sign in again.`;
 
+/** FR1.4 copy. The email is shown unmasked: the user's own client displays it, as the sign-in rejection already does (oauth.ts). */
+export const removedMsg = (email: string) => `The Google account ${email} is no longer allowed on this server. Ask the server owner to add it back, then remove and re-add the connector.`;
+export const unavailableMsg = "Access checks are unavailable on this server right now. Try again later."; // FR3.2 state
+
 /** The connection's own Google client. Called with no arguments by the GA and GTM tool code. */
 function client() {
   const c = als.getStore(), cfg = googleCfg();
-  if (!c?.rt || !cfg) throw new CredError(MISSING(c));
+  if (!c?.rt || !cfg) throw new CredError(c?.reason === "removed" ? removedMsg(String(c.email)) : c?.reason === "unavailable" ? unavailableMsg : MISSING(c));
   const o = new OAuth2Client(cfg.id, cfg.secret);
   o.setCredentials({ refresh_token: c.rt });
   return o;
